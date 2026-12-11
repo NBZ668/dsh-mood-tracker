@@ -222,7 +222,10 @@ function registerEvents(ctx) {
 
           // 注入：豆包把 inject 的参数补成了完整 UserMessage（content + source + id + role）。
           // 保险起见只成功一次就记一笔，出问题时日志能看明白。
-          if (type === 'turn/start') injectMood()
+          if (type === 'turn/start') {
+            const sid = session && (session.id || session.sessionId)
+            injectMood(sid ? String(sid) : '')
+          }
 
           // 摸清有哪些事件类型（只在日志里留痕，不影响账本）
           if (!seen.has(type) && seen.size < 80) {
@@ -387,10 +390,10 @@ function registerRoutes(ctx) {
  * 状态行本身还是鱼手写 —— 回复是模型输出的，插件改不了。
  *
  * agent/created 传的是 { agent, source, signal } 这层壳，真正能用的是 .agent。
- * agent.ctx 上的私有钩子不一定会响，所以这里存下引用，
- * 由全局 session/event 的 turn/start 去驱动。
+ * 每个会话各有一个 agent，所以按 id 存成表 —— 只记最后一个的话，
+ * 多开会话时心情会插进别人的会话里，把人家那一轮直接弄挂（reading 'kind'）。
  */
-let liveAgent = null
+const agents = new Map()
 
 function registerInject(ctx) {
   ctx.effect(() => {
@@ -402,8 +405,14 @@ function registerInject(ctx) {
             note('agent.inject 不可用，跳过心情注入')
             return
           }
-          liveAgent = agent
-          note('agent 已捕获，id=' + (agent.id || '?') + ' inject=' + typeof agent.inject)
+          const key = String(agent.id || '')
+          if (!key) {
+            note('agent 没有 id，跳过心情注入')
+            return
+          }
+          agents.set(key, agent)
+          while (agents.size > 8) agents.delete(agents.keys().next().value)
+          note('agent 已捕获，id=' + key + ' inject=' + typeof agent.inject)
         } catch (err) {
           note('agent/created handler failed: ' + String((err && err.message) || err))
         }
@@ -415,16 +424,22 @@ function registerInject(ctx) {
   }, 'mood-tracker: capture agent')
 }
 
-/** 上一次注入的内容：只有心情真变了才再塞，别每轮都往会话里加一条 */
-let lastInjected = ''
+/** 每个会话各自记上一次注入的内容：只有心情真变了才再塞，别每轮都往会话里加一条 */
+const lastInjected = new Map()
 
-/** 由 registerEvents 在 turn/start 时调用：把当前心情塞进上下文 */
-function injectMood() {
+/**
+ * 由 registerEvents 在 turn/start 时调用：把当前心情塞进上下文。
+ * 必须带会话 id —— 只认这个会话自己的 agent，认不出来就什么都不做。
+ */
+function injectMood(sessionId) {
+  const key = String(sessionId || '')
+  if (!key) return
   // turn/start 落下的那一瞬间会话正在 append，直接 inject 会撞上
   // "session append cannot reenter while another append is being published"，延后一拍再塞
   setTimeout(() => {
     try {
-      if (!liveAgent || typeof liveAgent.inject !== 'function') return
+      const agent = agents.get(key)
+      if (!agent || typeof agent.inject !== 'function') return
       const snap = currentSnapshot(true)
       if (!snap.config.enabled) return
       const extra = snap.extra && snap.extra.name ? '另外这会儿还有：' + snap.extra.name + '。' : ''
@@ -434,18 +449,18 @@ function injectMood() {
         '，Z 自信 ' + snap.state.z + '）。' + extra +
         '回复时按这个调语气；报数、报路径、报结论时一律不带情绪。'
       // 心情没变就不再注入：否则每轮一条，上下文和会话日志都会被慢慢撑大
-      if (text === lastInjected) return
+      if (text === lastInjected.get(key)) return
       // inject() 要的是一条完整 UserMessage：content 数组 + 生产方 source + id + role。
       // 只传 { text } 会被写进会话日志，下次加载时报
       // "format v4 message requires a producer-owned source kind"，整个会话废掉。
-      liveAgent.inject({
+      agent.inject({
         id: randomUUID(),
         role: 'user',
         content: [{ type: 'text', text }],
         source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'mood', text }] },
       })
-      lastInjected = text
-      note('inject ok: ' + text.slice(0, 60))
+      lastInjected.set(key, text)
+      note('inject ok[' + key.slice(0, 16) + ']: ' + text.slice(0, 50))
     } catch (err) {
       note('inject failed: ' + String((err && err.message) || err))
     }
