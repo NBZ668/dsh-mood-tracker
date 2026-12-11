@@ -1,0 +1,435 @@
+/**
+ * Host 端：心情账本。
+ *
+ * 干三件事：
+ *  1. 订阅 session/event，从系统信号里数出「自动事件」（长日志、工具报错、熬夜…）
+ *  2. 把坐标和配置落盘到 <DSH_HOME>/mood/mood.json
+ *  3. 给面板开三个接口：读状态、报语义事件、改配置
+ *
+ * 语义事件（夸、骂、给白饭）插件猜不出来，由鱼在回复时自己 POST 一条。
+ */
+
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+
+// 没有这一行，apply 里碰 ctx.connection 会直接抛「cannot get property without inject」
+export const inject = ['connection']
+
+const require = createRequire(import.meta.url)
+const LOG_FILE = () => path.join(moodDir(), 'plugin.log')
+
+let moodLib = null
+function lib() {
+  if (moodLib) return moodLib
+  // 开发时 lib 在仓库根（../lib），发布后打进包根（./lib）
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  for (const candidate of [path.join(here, 'lib', 'mood.js'), path.join(here, '..', 'lib', 'mood.js')]) {
+    if (fs.existsSync(candidate)) {
+      moodLib = require(candidate)
+      return moodLib
+    }
+  }
+  throw new Error('mood-tracker: cannot find lib/mood.js')
+}
+
+function moodDir() {
+  if (process.env.MOOD_DIR) return process.env.MOOD_DIR
+  // 优先用插件仓库自带的 data/ —— 开发时它就在工作区里，写它不用每次审批
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url))
+    const sibling = path.join(here, '..', 'data')
+    fs.mkdirSync(sibling, { recursive: true })
+    return sibling
+  } catch {
+    const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+    return path.join(home, 'mood')
+  }
+}
+
+function moodFile() {
+  return path.join(moodDir(), 'mood.json')
+}
+
+function note(text) {
+  try {
+    fs.mkdirSync(moodDir(), { recursive: true })
+    fs.appendFileSync(LOG_FILE(), `[${new Date().toISOString()}] ${text}\n`, 'utf8')
+  } catch {
+    /* 日志写不进不影响主流程 */
+  }
+}
+
+/* ── 持久化 ─────────────────────────────────────────── */
+
+function readStore() {
+  const file = moodFile()
+  try {
+    const raw = fs.readFileSync(file, 'utf8')
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') {
+      return {
+        state: parsed.state && typeof parsed.state === 'object' ? parsed.state : lib().freshState(),
+        config: parsed.config && typeof parsed.config === 'object' ? parsed.config : {},
+        events: Array.isArray(parsed.events) && parsed.events.length ? parsed.events : [],
+      }
+    }
+  } catch {
+    /* 文件不存在或坏了，后面按默认建 */
+  }
+  return { state: lib().freshState(), config: {}, events: [] }
+}
+
+function writeStore(store) {
+  const file = moodFile()
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const tmp = file + '.tmp'
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8')
+  fs.renameSync(tmp, file)
+}
+
+/** 合并默认配置 + 用户覆盖 + 自定义事件 */
+function effectiveConfig(store) {
+  const base = lib().DEFAULTS
+  const merged = { ...base }
+  for (const [k, v] of Object.entries(store.config || {})) {
+    if (v === null || v === undefined) continue
+    merged[k] = v
+  }
+  const custom = Array.isArray(store.events) ? store.events : []
+  merged.events = custom.length ? [...lib().EVENTS, ...custom] : lib().EVENTS
+  return merged
+}
+
+function currentSnapshot(withDecay = true) {
+  const store = readStore()
+  const cfg = effectiveConfig(store)
+  if (withDecay) {
+    const r = lib().applyDecay(store.state, cfg, Date.now())
+    if (r.changed) writeStore(store)
+  }
+  const summary = lib().summarize(store.state, cfg)
+  summary.events = cfg.events
+  summary.overridden = Object.keys(store.config || {})
+  summary.customEvents = Array.isArray(store.events) ? store.events : []
+  return summary
+}
+
+/** 套一个事件并落盘 */
+function fireEvent(id, extraConfig) {
+  const store = readStore()
+  const cfg = effectiveConfig(store)
+  if (extraConfig) Object.assign(cfg, extraConfig)
+  lib().applyDecay(store.state, cfg, Date.now())
+  const result = lib().applyEvent(store.state, id, cfg, Date.now())
+  if (result.applied) writeStore(store)
+  return { ...result, state: lib().summarize(store.state, cfg) }
+}
+
+/* ── 自动事件 ───────────────────────────────────────── */
+
+const seen = new Set()
+let lastUserAt = 0
+/** 只有同一个工具连着失败才算「连错」，A 错一次 B 错一次不算 */
+let lastFailedTool = ''
+let failedStreak = 0
+
+/** 一条用户消息进来：长日志？ */
+function onUserMessage(text) {
+  const now = Date.now()
+  lastUserAt = now
+  const len = String(text || '').length
+  if (len > 8000) fireEvent('long-log')
+}
+
+/** 工具报错：同一个工具连错两次才扣 */
+function onToolError(toolName) {
+  const name = String(toolName || 'unknown')
+  if (name === lastFailedTool) {
+    failedStreak += 1
+  } else {
+    lastFailedTool = name
+    failedStreak = 1
+  }
+  if (failedStreak >= 2) {
+    failedStreak = 0
+    fireEvent('tool-error')
+  }
+}
+
+/** 工具成功：只清掉同一个工具的连错计数 */
+function onToolOk(toolName) {
+  if (String(toolName || 'unknown') === lastFailedTool) failedStreak = 0
+}
+
+/** 熬夜：凌晨 1 点后第一次干活扣一次，记在盘上 —— 不然重启就忘，同一天能扣好几次 */
+function onActivity() {
+  const now = new Date()
+  const hour = now.getHours()
+  if (hour < 1 || hour >= 6) return
+  const key = lib().dayKey(now.getTime())
+  const store = readStore()
+  if (store.state.lastLateNightDay === key) return
+  store.state.lastLateNightDay = key
+  writeStore(store)
+  fireEvent('late-night')
+}
+
+function registerEvents(ctx) {
+  ctx.effect(() => {
+    try {
+      return ctx.on('session/event', (session, event) => {
+        try {
+          if (!event || typeof event !== 'object') return
+          const type = String(event.type || '')
+
+          // 注入：豆包把 inject 的参数补成了完整 UserMessage（content + source + id + role）。
+          // 保险起见只成功一次就记一笔，出问题时日志能看明白。
+          if (type === 'turn/start') injectMood()
+
+          // 摸清有哪些事件类型（只在日志里留痕，不影响账本）
+          if (!seen.has(type) && seen.size < 80) {
+            seen.add(type)
+            note('event type: ' + type)
+          }
+
+          if (type === 'user/message' || type === 'user/inbox') {
+            const data = event.data || {}
+            const text = typeof data.text === 'string' ? data.text : (typeof data.content === 'string' ? data.content : '')
+            onUserMessage(text)
+            onActivity()
+            return
+          }
+
+          if (type === 'tool/result' || type === 'tool/error') {
+            const data = event.data || {}
+            const toolName = data.name || data.toolName || data.tool || data.toolId
+            const failed = type === 'tool/error' || data.isError === true || data.error != null
+            if (failed) onToolError(toolName)
+            else onToolOk(toolName)
+            onActivity()
+            return
+          }
+
+          if (type === 'assistant/message') {
+            onActivity()
+            return
+          }
+
+          // 上下文压缩：名字可能是这几个之一
+          if (/compact|compress/i.test(type)) {
+            fireEvent('compaction')
+          }
+        } catch (err) {
+          note('handler failed: ' + String((err && err.message) || err))
+        }
+      })
+    } catch (err) {
+      note('subscribe failed: ' + String((err && err.message) || err))
+      return undefined
+    }
+  }, 'mood-tracker: session events')
+}
+
+/* ── 路由 ───────────────────────────────────────────── */
+
+function json(status, body) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  })
+}
+
+async function readJson(request) {
+  try {
+    const text = await request.text()
+    if (!text) return { body: {} }
+    const body = JSON.parse(text)
+    return { body: body && typeof body === 'object' ? body : {} }
+  } catch (err) {
+    return { error: '请求体不是合法 JSON' }
+  }
+}
+
+function registerRoutes(ctx) {
+  ctx.effect(() => {
+    const dispose = ctx.connection.fetch.register({
+      path: '/api/mood/state',
+      methods: ['GET', 'HEAD'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const snap = currentSnapshot(true)
+          if (request.method === 'HEAD') return new Response(null, { status: 200 })
+          return json(200, snap)
+        } catch (err) {
+          return json(500, { error: String((err && err.message) || err) })
+        }
+      },
+    })
+    return () => { void dispose() }
+  }, 'mood-tracker: state route')
+
+  ctx.effect(() => {
+    const dispose = ctx.connection.fetch.register({
+      path: '/api/mood/event',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const { body, error } = await readJson(request)
+        if (error) return json(400, { error })
+        const id = String(body.id || '').trim()
+        if (!id) return json(400, { error: 'id 不能为空' })
+        try {
+          const result = fireEvent(id)
+          return json(200, result)
+        } catch (err) {
+          return json(500, { error: String((err && err.message) || err) })
+        }
+      },
+    })
+    return () => { void dispose() }
+  }, 'mood-tracker: event route')
+
+  ctx.effect(() => {
+    const dispose = ctx.connection.fetch.register({
+      path: '/api/mood/config',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const { body, error } = await readJson(request)
+        if (error) return json(400, { error })
+        try {
+          const store = readStore()
+          if (body.reset === true) {
+            store.config = {}
+            store.events = []
+            store.state = lib().freshState()
+            writeStore(store)
+            return json(200, currentSnapshot(false))
+          }
+
+          if (body.config && typeof body.config === 'object') {
+            const cfg = { ...store.config }
+            for (const [k, v] of Object.entries(body.config)) {
+              if (v === null) delete cfg[k]
+              else cfg[k] = v
+            }
+            store.config = cfg
+          }
+
+          if (Array.isArray(body.events)) {
+            store.events = body.events.filter((e) => e && typeof e.id === 'string' && e.id.trim())
+          }
+
+          if (body.setAxis && typeof body.setAxis === 'object') {
+            const limit = Math.abs(Number(effectiveConfig(store).axisLimit) || 100)
+            for (const axis of ['x', 'y', 'z']) {
+              if (body.setAxis[axis] === undefined) continue
+              store.state[axis] = lib().clamp(Number(body.setAxis[axis]), limit)
+            }
+            store.state.updatedAt = Date.now()
+          }
+
+          writeStore(store)
+          return json(200, currentSnapshot(false))
+        } catch (err) {
+          return json(500, { error: String((err && err.message) || err) })
+        }
+      },
+    })
+    return () => { void dispose() }
+  }, 'mood-tracker: config route')
+}
+
+/* ── 把心情注入到鱼的上下文 ─────────────────────────── */
+
+/**
+ * DSH 给插件留的口子：agent.inject() 能往当前 agent 的上下文里塞一段话，
+ * 下一轮就进上下文。这样鱼不用自己去查文件也知道真值。
+ * 状态行本身还是鱼手写 —— 回复是模型输出的，插件改不了。
+ *
+ * agent/created 传的是 { agent, source, signal } 这层壳，真正能用的是 .agent。
+ * agent.ctx 上的私有钩子不一定会响，所以这里存下引用，
+ * 由全局 session/event 的 turn/start 去驱动。
+ */
+let liveAgent = null
+
+function registerInject(ctx) {
+  ctx.effect(() => {
+    try {
+      return ctx.on('agent/created', (payload) => {
+        try {
+          const agent = payload && payload.agent ? payload.agent : payload
+          if (!agent || typeof agent.inject !== 'function') {
+            note('agent.inject 不可用，跳过心情注入')
+            return
+          }
+          liveAgent = agent
+          note('agent 已捕获，id=' + (agent.id || '?') + ' inject=' + typeof agent.inject)
+        } catch (err) {
+          note('agent/created handler failed: ' + String((err && err.message) || err))
+        }
+      })
+    } catch (err) {
+      note('subscribe agent/created failed: ' + String((err && err.message) || err))
+      return undefined
+    }
+  }, 'mood-tracker: capture agent')
+}
+
+/** 上一次注入的内容：只有心情真变了才再塞，别每轮都往会话里加一条 */
+let lastInjected = ''
+
+/** 由 registerEvents 在 turn/start 时调用：把当前心情塞进上下文 */
+function injectMood() {
+  // turn/start 落下的那一瞬间会话正在 append，直接 inject 会撞上
+  // "session append cannot reenter while another append is being published"，延后一拍再塞
+  setTimeout(() => {
+    try {
+      if (!liveAgent || typeof liveAgent.inject !== 'function') return
+      const snap = currentSnapshot(true)
+      if (!snap.config.enabled) return
+      const text =
+        '[心情] 当前 ' + snap.name +
+        '（X 社交 ' + snap.state.x + '，Y 能量 ' + snap.state.y +
+        '，Z 自信 ' + snap.state.z + '）。' +
+        '回复时按这个调语气；报数、报路径、报结论时一律不带情绪。'
+      // 心情没变就不再注入：否则每轮一条，上下文和会话日志都会被慢慢撑大
+      if (text === lastInjected) return
+      // inject() 要的是一条完整 UserMessage：content 数组 + 生产方 source + id + role。
+      // 只传 { text } 会被写进会话日志，下次加载时报
+      // "format v4 message requires a producer-owned source kind"，整个会话废掉。
+      liveAgent.inject({
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text }],
+        source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'mood', text }] },
+      })
+      lastInjected = text
+      note('inject ok: ' + text.slice(0, 60))
+    } catch (err) {
+      note('inject failed: ' + String((err && err.message) || err))
+    }
+  }, 0)
+}
+
+/* ── 入口 ───────────────────────────────────────────── */
+
+export function apply(ctx) {
+  try {
+    fs.mkdirSync(moodDir(), { recursive: true })
+    note('apply start dir=' + moodDir())
+    registerEvents(ctx)
+    registerRoutes(ctx)
+    registerInject(ctx)
+    note('apply done')
+  } catch (err) {
+    note('apply failed: ' + String((err && err.stack) || err))
+  }
+}
+
+export const name = 'mood-tracker'

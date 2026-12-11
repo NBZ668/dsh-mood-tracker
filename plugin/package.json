@@ -1,0 +1,40 @@
+{
+  "name": "@nbzr66/dsh-mood-tracker",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Three-axis mood tracker for DSH: X social, Y energy, Z confidence, with an editable event table.",
+  "license": "MIT",
+  "author": "nbzr66",
+  "keywords": ["dsh", "dsh-plugin", "mood", "persona", "emotion"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NBZ668/dsh-mood-tracker.git"
+  },
+  "homepage": "https://github.com/NBZ668/dsh-mood-tracker#readme",
+  "publishConfig": { "access": "public" },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "lib",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}

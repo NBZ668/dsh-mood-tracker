@@ -1,0 +1,3 @@
+- insert:
+    - id: mood-tracker
+      name: '@nbzr66/dsh-mood-tracker'
