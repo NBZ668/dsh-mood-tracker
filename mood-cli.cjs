@@ -49,12 +49,57 @@ function backupToday() {
   }
 }
 
+/**
+ * 抢一个独占锁：插件那边也可能同时在写，不排队就会互相盖。
+ */
+function acquireLock(dir, name, timeoutMs = 3000) {
+  const lockPath = path.join(dir, name + '.lock')
+  const deadline = Date.now() + timeoutMs
+  fs.mkdirSync(dir, { recursive: true })
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx')
+      fs.writeSync(fd, String(process.pid))
+      fs.closeSync(fd)
+      return () => {
+        try {
+          fs.unlinkSync(lockPath)
+        } catch {
+          /* 已经被清掉 */
+        }
+      }
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err
+      try {
+        const st = fs.statSync(lockPath)
+        if (Date.now() - st.mtimeMs > 30000) {
+          fs.unlinkSync(lockPath)
+          continue
+        }
+      } catch {
+        /* 当别人的继续等 */
+      }
+      if (Date.now() > deadline) throw new Error('lock timeout: ' + lockPath)
+      const end = Date.now() + 40
+      while (Date.now() < end) {
+        /* 短自旋 */
+      }
+    }
+  }
+}
+
 function write(store) {
-  fs.mkdirSync(path.dirname(FILE), { recursive: true })
-  backupToday()
-  const tmp = FILE + '.tmp'
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8')
-  fs.renameSync(tmp, FILE)
+  const dir = path.dirname(FILE)
+  fs.mkdirSync(dir, { recursive: true })
+  const release = acquireLock(dir, 'mood')
+  try {
+    backupToday()
+    const tmp = FILE + '.tmp'
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8')
+    fs.renameSync(tmp, FILE)
+  } finally {
+    release()
+  }
 }
 
 function cfgOf(store) {
@@ -69,6 +114,28 @@ const store = read()
 const cfg = cfgOf(store)
 Object.assign(cfg, extra)
 mood.applyDecay(store.state, cfg, Date.now())
+
+if (cmd === 'config') {
+  const pairs = process.argv.slice(3)
+  if (!pairs.length) {
+    console.log(JSON.stringify(store.config || {}, null, 2))
+    process.exit(0)
+  }
+  const next = { ...(store.config || {}) }
+  for (const pair of pairs) {
+    const [k, v] = String(pair).split('=')
+    if (!k) continue
+    if (v === undefined) {
+      delete next[k]
+      continue
+    }
+    const n = Number(v)
+    next[k] = Number.isFinite(n) ? n : v === 'true' ? true : v === 'false' ? false : v
+  }
+  write({ state: store.state, config: next, events: store.events || [] })
+  console.log('✓ 配置已更新：' + JSON.stringify(next))
+  process.exit(0)
+}
 
 if (cmd === 'backup') {
   const dir = backupsDir()

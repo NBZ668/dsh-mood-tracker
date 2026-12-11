@@ -109,13 +109,59 @@ function backupToday() {
   }
 }
 
+/**
+ * 抢一个独占锁：CLI 和插件同时改同一个文件会互相盖，用 .lock 排队。
+ * 抢不到就短自旋等，锁主进程死了会按 30 秒过期清掉。
+ */
+function acquireLock(dir, name, timeoutMs = 3000) {
+  const lockPath = path.join(dir, name + '.lock')
+  const deadline = Date.now() + timeoutMs
+  fs.mkdirSync(dir, { recursive: true })
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx')
+      fs.writeSync(fd, String(process.pid))
+      fs.closeSync(fd)
+      return () => {
+        try {
+          fs.unlinkSync(lockPath)
+        } catch {
+          /* 已经被清掉了 */
+        }
+      }
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err
+      try {
+        const st = fs.statSync(lockPath)
+        if (Date.now() - st.mtimeMs > 30000) {
+          fs.unlinkSync(lockPath)
+          continue
+        }
+      } catch {
+        /* 拿不到 stat 就当别人的，继续等 */
+      }
+      if (Date.now() > deadline) throw new Error('lock timeout: ' + lockPath)
+      const end = Date.now() + 40
+      while (Date.now() < end) {
+        /* 短自旋 */
+      }
+    }
+  }
+}
+
 function writeStore(store) {
   const file = moodFile()
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  backupToday()
-  const tmp = file + '.tmp'
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8')
-  fs.renameSync(tmp, file)
+  const dir = path.dirname(file)
+  fs.mkdirSync(dir, { recursive: true })
+  const release = acquireLock(dir, 'mood')
+  try {
+    backupToday()
+    const tmp = file + '.tmp'
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8')
+    fs.renameSync(tmp, file)
+  } finally {
+    release()
+  }
 }
 
 /** 合并默认配置 + 用户覆盖 + 自定义事件 */
@@ -443,13 +489,19 @@ function injectMood(sessionId) {
       const snap = currentSnapshot(true)
       if (!snap.config.enabled) return
       const extra = snap.extra && snap.extra.name ? '另外这会儿还有：' + snap.extra.name + '。' : ''
+      // 状态行开关关掉之后，插件不再生成那行字 —— 但鱼看不见开关，得有人告诉它
+      const noLine = snap.config.showStatus ? '' : '状态行开关是关的，回复末尾别再挂那行。'
       const text =
         '[心情] 当前 ' + snap.name +
         '（X 社交 ' + snap.state.x + '，Y 能量 ' + snap.state.y +
-        '，Z 自信 ' + snap.state.z + '）。' + extra +
-        '回复时按这个调语气；报数、报路径、报结论时一律不带情绪。'
-      // 心情没变就不再注入：否则每轮一条，上下文和会话日志都会被慢慢撑大
-      if (text === lastInjected.get(key)) return
+        '，Z 自信 ' + snap.state.z + '）。' + extra + noLine +
+        '回复时按这个调语气；报数、报路径、报结论时一律不带情绪。' +
+        '说完话顺手判一眼：这轮有没有该记的事（被夸、被骂、吃到白饭、干完交代的活、提到别的 AI）。有就报一条，没有就别硬凑。'
+      // 心情没变就不再注入，免得把会话撑大；但半小时至少提醒一次，
+      // 不然一直是同一个心情，鱼就永远想不起来该记账
+      const prev = lastInjected.get(key)
+      const now = Date.now()
+      if (prev && prev.text === text && now - prev.t < 30 * 60000) return
       // inject() 要的是一条完整 UserMessage：content 数组 + 生产方 source + id + role。
       // 只传 { text } 会被写进会话日志，下次加载时报
       // "format v4 message requires a producer-owned source kind"，整个会话废掉。
@@ -459,7 +511,7 @@ function injectMood(sessionId) {
         content: [{ type: 'text', text }],
         source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'mood', text }] },
       })
-      lastInjected.set(key, text)
+      lastInjected.set(key, { text, t: now })
       note('inject ok[' + key.slice(0, 16) + ']: ' + text.slice(0, 50))
     } catch (err) {
       note('inject failed: ' + String((err && err.message) || err))

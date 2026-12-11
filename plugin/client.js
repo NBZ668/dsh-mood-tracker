@@ -353,13 +353,16 @@ window.__ModuleLoader__.load({
 
       const addEvent = () => {
         markDirty()
-        setDraft((d) => ({
-          ...d,
-          events: [
-            ...d.events,
-            { id: 'custom-' + Date.now(), label: '新的判据', kind: 'semantic', custom: true, deltas: { x: 10, y: 0, z: 0 } },
-          ],
-        }))
+        setDraft((d) => {
+          const n = d.events.filter((e) => e.custom).length + 1
+          return {
+            ...d,
+            events: [
+              ...d.events,
+              { id: 'custom-' + Date.now(), label: '新判据 ' + n, kind: 'semantic', custom: true, deltas: { x: 10, y: 0, z: 0 } },
+            ],
+          }
+        })
       }
 
       const removeEvent = (id) => {
