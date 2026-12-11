@@ -1,5 +1,7 @@
 # @nbzr66/dsh-mood-tracker
 
+[![npm version](https://img.shields.io/npm/v/@nbzr66/dsh-mood-tracker.svg)](https://www.npmjs.com/package/@nbzr66/dsh-mood-tracker)
+
 给 DSH 里那条鱼一个**能算的心情**：三个轴的坐标，加一张可编辑的判据表。
 
 不靠 prompt 演，靠数字记。事件驱动，纯本地，不调模型。
@@ -73,7 +75,24 @@
 - 只塞一行：`[心情] 当前 亲近（X 社交 100，Y 能量 15，Z 自信 15）。另外这会儿还有：害羞。`
 - 关掉总开关就不再注入
 
-**注意**：注入的必须是一条完整的 `UserMessage`（`content` + `source` + `id` + `role`）。只传 `{ text }` 会写进会话日志，下次加载报 `format v4 message requires a producer-owned source kind`，整个会话废掉。
+### 注入的形状必须跟内核对齐（踩过两次）
+
+`inject()` 收的不是一段文本，是一条**完整的 `UserMessage`**：
+
+```js
+agent.inject({
+  id: randomUUID(),
+  role: 'user',
+  content: [{ type: 'text', text }],
+  source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'mood', text }] },
+})
+```
+
+三个坑，都真踩过：
+
+1. **只传 `{ text }`**：没有 `source`，消息落盘后下次加载报 `format v4 message requires a producer-owned source kind`，整个会话打不开。
+2. **`source` 形状自创**：`kind` 不能是 `plugin`、也不能空；`runtime-context` 这一类只有 `form: 'snapshot'` + `sections[]` 一种合法写法。写成 `form: 'notice'` + `summary` 一样过不了 v4 校验 —— 文件在盘上，但会话列表里会消失。
+3. **手改日志时把整份压成一帧**：会话文件是多帧 zstd，**头帧必须只有一行**（session 头）。整份压成单帧，DSH 在列目录阶段就把这条当损坏跳过 —— 同样是「文件还在，会话不见了」。
 
 ## 状态行
 
@@ -104,6 +123,8 @@
 ```sh
 npm i @nbzr66/dsh-mood-tracker
 ```
+
+npm 页面：<https://www.npmjs.com/package/@nbzr66/dsh-mood-tracker>
 
 装完要在 profile 里挂上：`package.json` 的 `dependencies` 加这个包，`dsh.profile.bundles` 里也加一条，然后重启 DSH。重启后设置页里会出现「大肥鱼情绪」这一栏。
 
