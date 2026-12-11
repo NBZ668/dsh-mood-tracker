@@ -98,15 +98,33 @@
 
 四个上限填 0 就是不限。
 
+## 安装
+
+```sh
+npm i @nbzr66/dsh-mood-tracker
+```
+
+装完要在 profile 里挂上：`package.json` 的 `dependencies` 加这个包，`dsh.profile.bundles` 里也加一条，然后重启 DSH。重启后设置页里会出现「大肥鱼情绪」这一栏。
+
+开发时可以直接 `link:` 指到本地目录，改完重启 DSH 就生效。
+
+**依赖**：客户端部分挂在 `@deepseek-ai/dsh-client-ui-layout` 和 `@deepseek-ai/dsh-client-ui-settings` 上，这两个跟着 DSH 走，版本必须和 DSH 本体一致 —— 换 DSH 大版本后如果面板不显示，先看这里。Node 要 ≥ 20。
+
+**卸载**：从 `dependencies` 和 `dsh.profile.bundles` 里删掉那两行，重启。数据不会跟着删，`data/mood.json` 还在。
+
 ## 数据
 
 存在插件目录的 `data/mood.json`（找不到可写位置时退回 `$DSH_HOME/mood`），纯 JSON，随便看随便改。
 
-- `state` —— 当前坐标、当天每轴累计、最近变化
+- `state` —— 当前坐标、当天每轴累计、最近变化、附加情绪、最近事件时间
 - `config` —— 你改过的配置（只存覆盖项）
 - `events` —— 你自己加的判据
 
 删掉等于重置。
+
+**自动备份**：每天第一次写盘之前，先把改动前的那份复制到 `data/backups/mood-YYYY-MM-DD.json`，只留最近 7 份。手动备份用 `node mood-cli.cjs backup`，文件名是本地时间。
+
+**注意**：`data/` 在插件目录里，如果插件目录在工作区外面，第一次写入会触发 DSH 的沙箱审批。想免掉这一步，把插件放在工作区内，或者用 `MOOD_DIR` 环境变量把数据目录指到工作区里。
 
 ## 接口
 
@@ -122,8 +140,11 @@
 
 ```sh
 node mood-cli.cjs show          # 看状态和全部事件
-node mood-cli.cjs praise        # 报一条
+node mood-cli.cjs praise        # 报一条（夸）
 node mood-cli.cjs big-bug       # 报大事故
+node mood-cli.cjs backup        # 立刻备份一份
+node mood-cli.cjs export        # 整个 mood.json 打到标准输出，拿去存档或比对
+node mood-cli.cjs reset         # 清空心情（配置和自定义判据留着，清之前自动备份）
 ```
 
 ## 不做什么

@@ -21,9 +21,40 @@ function read() {
   }
 }
 
+function backupsDir() {
+  return path.join(path.dirname(FILE), 'backups')
+}
+
+const pad2 = (n) => String(n).padStart(2, '0')
+/** 本地日期，跟 lib 里的 dayKey 一码事 —— 别用 toISOString，那是 UTC，凌晨会对不上 */
+function localDay(d = new Date()) {
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate())
+}
+
+/** 当天第一次写盘之前，先把改动前的样子存一份。只留最近 7 份。 */
+function backupToday() {
+  try {
+    const dir = backupsDir()
+    const target = path.join(dir, `mood-${localDay()}.json`)
+    if (fs.existsSync(target) || !fs.existsSync(FILE)) return
+    fs.mkdirSync(dir, { recursive: true })
+    fs.copyFileSync(FILE, target)
+    const keep = fs
+      .readdirSync(dir)
+      .filter((f) => /^mood-\d{4}-\d{2}-\d{2}\.json$/.test(f))
+      .sort()
+    while (keep.length > 7) fs.unlinkSync(path.join(dir, keep.shift()))
+  } catch {
+    /* 备份失败不影响主流程 */
+  }
+}
+
 function write(store) {
   fs.mkdirSync(path.dirname(FILE), { recursive: true })
-  fs.writeFileSync(FILE, JSON.stringify(store, null, 2), 'utf8')
+  backupToday()
+  const tmp = FILE + '.tmp'
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8')
+  fs.renameSync(tmp, FILE)
 }
 
 function cfgOf(store) {
@@ -38,6 +69,34 @@ const store = read()
 const cfg = cfgOf(store)
 Object.assign(cfg, extra)
 mood.applyDecay(store.state, cfg, Date.now())
+
+if (cmd === 'backup') {
+  const dir = backupsDir()
+  fs.mkdirSync(dir, { recursive: true })
+  const d = new Date()
+  const stamp = localDay(d) + '-' + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds())
+  const target = path.join(dir, 'manual-' + stamp + '.json')
+  fs.copyFileSync(FILE, target)
+  console.log('✓ 备份到 ' + target)
+  process.exit(0)
+}
+
+if (cmd === 'export') {
+  process.stdout.write(JSON.stringify(store, null, 2) + '\n')
+  process.exit(0)
+}
+
+if (cmd === 'reset') {
+  const clean = {
+    state: mood.freshState(),
+    config: store.config || {},
+    events: store.events || [],
+  }
+  write(clean)
+  console.log('✓ 心情清空了（配置和自定义判据都留着，改动前那份已备份）')
+  console.log(mood.statusLine(clean.state, cfg))
+  process.exit(0)
+}
 
 if (!cmd || cmd === 'show' || cmd === 'list') {
   console.log('状态: ' + mood.stateName(store.state, cfg))

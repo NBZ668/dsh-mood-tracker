@@ -1,10 +1,11 @@
 {
   "name": "@nbzr66/dsh-mood-tracker",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Three-axis mood tracker for DSH: X social, Y energy, Z confidence, with an editable event table.",
   "license": "MIT",
   "author": "nbzr66",
+  "engines": { "node": ">=20" },
   "keywords": ["dsh", "dsh-plugin", "mood", "persona", "emotion"],
   "repository": {
     "type": "git",

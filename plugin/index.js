@@ -83,9 +83,36 @@ function readStore() {
   return { state: lib().freshState(), config: {}, events: [] }
 }
 
+/**
+ * 每天第一次写盘之前，先把上一次的样子存一份。
+ * 存的是「改动前」的文件，所以要在替换之前调用。只留最近 7 份。
+ */
+function backupToday() {
+  try {
+    const file = moodFile()
+    const dir = path.join(moodDir(), 'backups')
+    // 本地日期，跟 mood.json 里的 day 一个口径 —— toISOString 是 UTC，凌晨会错一天
+    const d = new Date()
+    const p = (n) => String(n).padStart(2, '0')
+    const key = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+    const target = path.join(dir, `mood-${key}.json`)
+    if (fs.existsSync(target) || !fs.existsSync(file)) return
+    fs.mkdirSync(dir, { recursive: true })
+    fs.copyFileSync(file, target)
+    const keep = fs
+      .readdirSync(dir)
+      .filter((f) => /^mood-\d{4}-\d{2}-\d{2}\.json$/.test(f))
+      .sort()
+    while (keep.length > 7) fs.unlinkSync(path.join(dir, keep.shift()))
+  } catch {
+    /* 备份失败不影响主流程 */
+  }
+}
+
 function writeStore(store) {
   const file = moodFile()
   fs.mkdirSync(path.dirname(file), { recursive: true })
+  backupToday()
   const tmp = file + '.tmp'
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8')
   fs.renameSync(tmp, file)

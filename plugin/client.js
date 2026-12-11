@@ -301,6 +301,17 @@ window.__ModuleLoader__.load({
         setDraft((d) => ({ ...d, config: { ...d.config, [key]: value } }))
       }
 
+      /** 一条事件同时动几个轴时，把每个轴的分值都摆出来 —— 只看一个数看不出它动了三处 */
+      const deltaText = (ev) => {
+        const d = ev && ev.deltas && typeof ev.deltas === 'object' ? ev.deltas : null
+        if (!d) return ''
+        const parts = ['x', 'y', 'z']
+          .map((k) => ({ k: k.toUpperCase(), v: Number(d[k]) || 0 }))
+          .filter((it) => it.v !== 0)
+          .map((it) => it.k + (it.v > 0 ? '+' : '') + it.v)
+        return parts.length > 1 ? parts.join(' · ') : ''
+      }
+
       const setEventDelta = (id, value) => {
         markDirty()
         setDraft((d) => ({
@@ -399,8 +410,13 @@ window.__ModuleLoader__.load({
               ? h('span', { style: { fontSize: '13px', color: '#9a7bd1' } }, '· ' + snap.extra.name)
               : null,
             snap && snap.dayGain !== undefined
-              ? h('span', { style: { ...S.hint, marginLeft: 'auto' } },
-                `今天 +${snap.dayGain} / −${snap.dayLoss}`)
+              ? h('span', { style: { ...S.hint, marginLeft: 'auto', textAlign: 'right' } },
+                h('span', { style: { display: 'block' } }, `今天 +${snap.dayGain} / −${snap.dayLoss}`),
+                snap.dayGainByAxis && snap.dayLossByAxis
+                  ? h('span', { style: { display: 'block', fontSize: '10px', opacity: 0.7, marginTop: '2px' } },
+                    ['x', 'y', 'z'].map((k) => k.toUpperCase() + ' +' + (Number(snap.dayGainByAxis[k]) || 0) +
+                      '/−' + (Number(snap.dayLossByAxis[k]) || 0)).join(' · '))
+                  : null)
               : null,
           ),
           h('details', { style: { marginTop: '10px', fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #8a8a90)' } },
@@ -420,7 +436,12 @@ window.__ModuleLoader__.load({
             h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-link, #6aa9e0)', fontWeight: 600, marginBottom: '6px' } },
               AXIS_META[group.axis].label + ' · ' + AXIS_META[group.axis].neg + ' ↔ ' + AXIS_META[group.axis].pos),
             ...group.items.map((ev) => h('div', { key: ev.id, style: S.row },
-                h('span', { style: S.label, title: ev.label }, ev.label),
+                h('span', { style: S.label, title: ev.label },
+                  h('span', {}, ev.label),
+                  deltaText(ev)
+                    ? h('span', { style: { display: 'block', fontSize: '10px', fontWeight: 400, color: 'var(--dsw-alias-label-tertiary, #8a8a90)', marginTop: '1px' } },
+                      deltaText(ev))
+                    : null),
                 h('span', { style: { fontSize: '10px', color: 'var(--dsw-alias-label-tertiary, #8a8a90)' } },
                   ev.kind === 'auto' ? t('auto') : t('semantic')),
                 h('button', {

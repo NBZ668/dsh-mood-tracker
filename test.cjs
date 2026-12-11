@@ -136,5 +136,11 @@ applyEvent(s, 'soothed', { perDayFloor: 100 })
 show('被哄好', s)
 console.log('  骂狠了会先到厌恶（X ≤ −60 压过一切），被哄回来就落「放心」')
 
+console.log('\n=== 17. 骄傲上天：三轴全满 ===')
+s = { ...freshState(), x: 100, y: 100, z: 100 }
+show('满格', s)
+s = { ...freshState(), x: 100, y: 100, z: 99 }
+show('差一点', s)
+
 console.log('\n事件表 ' + EVENTS.length + ' 条（自动 ' + EVENTS.filter((e) => e.kind === 'auto').length +
   ' / 语义 ' + EVENTS.filter((e) => e.kind === 'semantic').length + '）')
