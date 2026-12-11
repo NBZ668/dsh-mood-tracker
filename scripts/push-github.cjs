@@ -29,13 +29,21 @@ if (!token) {
 
 const API = 'https://api.github.com';
 const BRANCH = 'main';
-const MESSAGE = 'feat: 0.1.0 —— 大肥鱼情绪系统\n\n'
-  + '三维坐标：X 社交、Y 能量、Z 自信，各 ±100。\n'
-  + '十四个状态：厌恶优先，其余按组合判；只看超过阈值的轴，最多两个。\n'
-  + '事件表：默认 21 条，自动事件走代码，语境事件交给模型；触发词只当提示器。\n'
-  + '多轴：一条事件可同时动几个轴，某轴贴顶只截那一个。\n'
-  + '注入：心情变了才用 agent.inject() 塞一行真值；必须传完整 UserMessage。\n'
-  + '面板：三维横条、判据可改可分轴、全局十项可调、判定规则可展开。';
+function pkgVersion() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin', 'package.json'), 'utf8')).version;
+  } catch {
+    return 'unknown';
+  }
+}
+
+const MESSAGE = 'release: 心情系统 v' + pkgVersion() + '\n\n'
+  + '三维坐标（X 社交 / Y 能量 / Z 自信）各 ±100，坐标内二十一档：\n'
+  + '含开心（三轴一起往上）、放心（刚被哄过）、骄傲上天（三轴全满）。\n'
+  + '事件表 24 条三类：自动 6、语境 17、附加情绪 1；同类事件 30 分钟内连发会加码。\n'
+  + '附加情绪（害羞）不占坐标，单独挂 10 分钟自己散。\n'
+  + '注入按会话 id 认 agent，认不出来就不插 —— 多开会话时串到别人家会把那一轮弄挂。\n'
+  + '每天首次写盘前自动备份到 data/backups（留 7 份）；CLI 有 backup / export / reset。';
 
 const FILES = [
   'LICENSE',
