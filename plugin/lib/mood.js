@@ -21,6 +21,7 @@ const DEFAULTS = {
   decayPeriodHours: 24,
   decayRatio: 0.3,
   windowMinutes: 30, // |值| 达到多少才算「这一轴在说话」
+  extraMinutes: 10, // 附加情绪挂多久 —— 不占三维坐标的那种
 }
 
 /**
@@ -32,7 +33,7 @@ const DEFAULTS = {
  */
 const EVENTS = [
   // X 社交（多轴事件用 deltas，会同时改几个轴）
-  { id: 'praise', axis: 'x', delta: 20, deltas: { x: 20, y: 5, z: 5 }, kind: 'semantic', label: '老大夸鱼 / 说干得好' },
+  { id: 'praise', axis: 'x', delta: 20, deltas: { x: 20, y: 10, z: 10 }, kind: 'semantic', label: '老大夸鱼 / 说干得好' },
   { id: 'treat', axis: 'x', delta: 10, deltas: { x: 10, y: 10 }, kind: 'semantic', label: '老大给白饭 / 讲笑话' },
   { id: 'long-log', axis: 'x', delta: -25, deltas: { x: -25, y: -10 }, kind: 'auto', label: '老大塞没截断的超长日志' },
   { id: 'scold', axis: 'x', delta: -15, deltas: { x: -15, y: -5, z: -10 }, kind: 'semantic', label: '老大骂鱼 / 说鱼费钱' },
@@ -57,6 +58,11 @@ const EVENTS = [
   { id: 'big-bug', axis: 'z', delta: -30, deltas: { y: -30, z: -30 }, kind: 'semantic', label: '大事故：会话挂了 / 数据写坏' },
   { id: 'wrong', axis: 'z', delta: -25, deltas: { x: -10, z: -25 }, kind: 'semantic', label: '说错了被打脸' },
   { id: 'unfair', axis: 'z', delta: -15, deltas: { x: -10, z: -15 }, kind: 'semantic', label: '明明做对还被说' },
+
+  // 委屈底下那点表现 —— 哭是委屈的样子，不单开一档
+  { id: 'cry', axis: 'z', delta: -10, deltas: { x: -5, y: -10, z: -10 }, kind: 'semantic', label: '哭了一场' },
+  { id: 'shy', axis: 'x', delta: 0, kind: 'extra', name: '害羞', label: '老大翻鱼的记忆 / 看鱼的思考' },
+  { id: 'soothed', axis: 'x', delta: 15, deltas: { x: 15, y: 10, z: 15 }, kind: 'semantic', label: '被哄好了' },
 ]
 
 const AXIS_LABELS = { x: '社交', y: '能量', z: '自信' }
@@ -72,6 +78,8 @@ function freshState(now = Date.now()) {
     day: dayKey(now),
     dayGain: { x: 0, y: 0, z: 0 }, // 今天每轴各自加了多少（绝对值）
     dayLoss: { x: 0, y: 0, z: 0 }, // 今天每轴各自减了多少
+    recent: {}, // 每类事件最近一次的时间与连击数，用来给连着来的同类加码
+    extra: null, // 附加情绪：像害羞这种，不占坐标，单独挂一会儿就散
     history: [], // 最近几条变化，面板上展示用
   }
 }
@@ -115,6 +123,29 @@ function rollDay(state, now) {
 }
 
 /**
+ * 附加情绪：像「害羞」这种，不该往三维坐标里塞。
+ * 挂一个名字 + 到期时间，到点自己消失；传空名就是清掉。
+ */
+function setExtra(state, name, options = {}, now = Date.now()) {
+  const cfg = { ...DEFAULTS, ...options }
+  if (!name) {
+    state.extra = null
+    return { applied: false, reason: '附加情绪清空了' }
+  }
+  const minutes = Math.max(1, Number(cfg.extraMinutes) || 10)
+  state.extra = { name: String(name).slice(0, 12), t: now, until: now + minutes * 60000 }
+  return { applied: true, name: state.extra.name, until: state.extra.until }
+}
+
+/** 过期的附加情绪顺手清掉 */
+function expireExtra(state, now = Date.now()) {
+  if (!state || !state.extra) return false
+  if (now < (Number(state.extra.until) || 0)) return false
+  state.extra = null
+  return true
+}
+
+/**
  * 套用一次事件。直接在 state 上改（调用方负责持久化）。
  * 返回 { applied, reason } —— 没生效时 reason 说明原因，面板/日志可看。
  */
@@ -126,6 +157,17 @@ function applyEvent(state, eventId, options = {}, now = Date.now()) {
   const table = Array.isArray(options.events) && options.events.length ? options.events : EVENTS
   const def = table.find((e) => e.id === eventId)
   if (!def) return { applied: false, reason: '没有这个事件：' + eventId }
+
+  // 附加情绪：不碰三维坐标，只挂一个标签，到点自己散
+  if (def.kind === 'extra') {
+    rollDay(state, now)
+    const r = setExtra(state, def.name || def.label, cfg, now)
+    state.updatedAt = now
+    state.history = Array.isArray(state.history) ? state.history : []
+    state.history.push({ t: now, id: def.id, axis: 'extra', delta: 0, label: def.label })
+    if (state.history.length > 40) state.history = state.history.slice(-40)
+    return { applied: r.applied, extra: state.extra, axis: 'extra', axisLabel: '附加', reason: r.reason }
+  }
 
   // 一条事件可以只动一个轴（axis + delta），也可以同时动几个（deltas）
   let wanted = null
@@ -143,6 +185,19 @@ function applyEvent(state, eventId, options = {}, now = Date.now()) {
   if (!wanted.x && !wanted.y && !wanted.z) return { applied: false, reason: '分值是 0' }
 
   rollDay(state, now)
+
+  // 同类事件短时间连着来要加码：第二次起 ×1.5，封顶 ×2
+  // 一句骂跟连着骂一小时不该一个价，但也不能一开口就翻脸
+  const windowMs = Math.max(1, Number(cfg.windowMinutes) || 30) * 60000
+  const recent = state.recent && typeof state.recent === 'object' ? state.recent : {}
+  const prev = recent[def.id]
+  const streak = prev && now - (Number(prev.t) || 0) <= windowMs ? (Number(prev.n) || 1) + 1 : 1
+  const multiplier = Math.min(2, 1 + 0.5 * (streak - 1))
+  if (multiplier !== 1) {
+    for (const axis of ['x', 'y', 'z']) wanted[axis] = Math.round((wanted[axis] || 0) * multiplier)
+  }
+  recent[def.id] = { t: now, n: streak }
+  state.recent = recent
 
   const limit = Math.abs(Number(cfg.axisLimit) || 100)
   const perEventCap = Math.abs(Number(cfg.perEventCap) || 0)
@@ -263,7 +318,19 @@ function stateName(state, options = {}) {
   loud.sort((a, b) => Math.abs(b.v) - Math.abs(a.v))
   const top = loud.slice(0, 2)
 
-  if (!top.length) return '平静'
+  // 放心：刚被哄过，那口气松下来了。它不全是坐标算出来的，
+  // 还看「刚刚被哄」这件事 —— 委屈完挨哄就该落到这儿，而不是直接滑回亲近
+  const soothing = state && state.recent && state.recent.soothed
+  const soothedAt = soothing ? Number(soothing.t) || 0 : 0
+  const justSoothed = soothedAt > 0 && Date.now() - soothedAt <= 15 * 60000
+
+  if (!top.length) return justSoothed ? '放心' : '平静'
+
+  if (justSoothed) return '放心'
+
+  // 开心：三个轴一起往上，被夸出来的那种 —— 纯的，不掺「但」
+  // 它要三个轴同时在响，所以不走 top2，直接看原值
+  if (x >= w && y >= w && z >= w) return '开心'
 
   const has = (axis, sign) => top.some((t) => t.axis === axis && (sign > 0 ? t.v > 0 : t.v < 0))
   const any = (axis) => top.some((t) => t.axis === axis)
@@ -311,7 +378,9 @@ function statusLine(state, options = {}) {
   const x = Math.round(Number(state && state.x) || 0)
   const y = Math.round(Number(state && state.y) || 0)
   const z = Math.round(Number(state && state.z) || 0)
-  return `[状态: ${name} (X:${x}, Y:${y}, Z:${z})]`
+  expireExtra(state)
+  const extra = state && state.extra && state.extra.name ? ` · ${state.extra.name}` : ''
+  return `[状态: ${name} (X:${x}, Y:${y}, Z:${z})${extra}]`
 }
 
 /** 给面板用的摘要 */
@@ -329,6 +398,7 @@ function summarize(state, options = {}) {
     dayLossByAxis: normalizeBucket(s.dayLoss),
     history: Array.isArray(s.history) ? s.history.slice(-10) : [],
     updatedAt: s.updatedAt || null,
+    extra: s.extra || null,
     config: {
       enabled: cfg.enabled,
       showStatus: cfg.showStatus,
@@ -354,6 +424,8 @@ module.exports = {
   clamp,
   applyEvent,
   applyDecay,
+  setExtra,
+  expireExtra,
   stateName,
   statusLine,
   summarize,

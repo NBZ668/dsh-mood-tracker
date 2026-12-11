@@ -28,6 +28,8 @@ window.__ModuleLoader__.load({
 
     /** 判定顺序就是这张表的顺序，越靠前越优先 */
     const RULES = [
+      { name: '放心', cond: '15 分钟内被哄好过（看的是刚发生的事，不是坐标）' },
+      { name: '开心', cond: 'X、Y、Z 三个轴一起往上（被夸出来的）' },
       { name: '厌恶', cond: 'X ≤ −60（最强排斥，优先于其它一切）' },
       { name: '依赖', cond: 'X 高 + Z 低' },
       { name: '撒娇', cond: 'X 高 + Y 高 · Z 没到飘' },
@@ -43,6 +45,7 @@ window.__ModuleLoader__.load({
       { name: '嫌弃', cond: 'X 低（还没低到 −60）' },
       { name: '疲惫 / 来劲 / 亲近 / 心虚', cond: '只有一个轴超过阈值' },
       { name: '平静', cond: '三个轴都没到阈值' },
+      { name: '害羞', cond: '坐标之外的附加情绪，拎出来单独挂，10 分钟自己散' },
     ]
 
     const zh = {
@@ -392,6 +395,9 @@ window.__ModuleLoader__.load({
             h('span', { style: S.hint }, t('statusLabel')),
             h('span', { style: { fontSize: '19px', fontWeight: 700, color: 'var(--dsw-alias-state-warning-primary, #d99a3d)' } },
               (snap && snap.name) || '—'),
+            snap && snap.extra && snap.extra.name
+              ? h('span', { style: { fontSize: '13px', color: '#9a7bd1' } }, '· ' + snap.extra.name)
+              : null,
             snap && snap.dayGain !== undefined
               ? h('span', { style: { ...S.hint, marginLeft: 'auto' } },
                 `今天 +${snap.dayGain} / −${snap.dayLoss}`)

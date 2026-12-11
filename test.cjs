@@ -1,5 +1,5 @@
 const {
-  freshState, applyEvent, applyDecay, stateName, statusLine, EVENTS,
+  freshState, applyEvent, applyDecay, stateName, statusLine, expireExtra, EVENTS,
 } = require('./lib/mood.js')
 
 function show(tag, s) {
@@ -95,6 +95,46 @@ applyEvent(s, 'praise')
 applyEvent(s, 'praise')
 applyEvent(s, 'praise')
 console.log('  ' + statusLine(s))
+
+console.log('\n=== 12. 同一件事连着来要加码 ===')
+s = freshState()
+const hit = []
+for (let i = 0; i < 3; i++) {
+  const r = applyEvent(s, 'scold', { perDayFloor: 100, perEventFloor: 30 })
+  hit.push(r.applied && r.applied[0] ? r.applied[0].delta : 0)
+}
+show('被骂三句', s)
+console.log('  三次扣 X：' + hit.join(' / ') + '（第一句全价，往后加码，封顶 ×2）')
+
+console.log('\n=== 13. 隔了一小时就不算连着 ===')
+s = freshState()
+const anHourAgo = Date.now() - 3600 * 1000
+const c1 = applyEvent(s, 'scold', { perDayFloor: 100, perEventFloor: 30 }, anHourAgo)
+const c2 = applyEvent(s, 'scold', { perDayFloor: 100, perEventFloor: 30 }, Date.now())
+console.log('  隔一小时再骂：' + (c1.applied ? c1.applied[0].delta : 0) + ' / ' +
+  (c2.applied ? c2.applied[0].delta : 0) + '（都该是 −15）')
+
+console.log('\n=== 14. 附加情绪：害羞不占坐标 ===')
+s = freshState()
+applyEvent(s, 'shy', {})
+console.log('  坐标一点没动：X' + s.x + ' Y' + s.y + ' Z' + s.z + '，挂上的是：' + (s.extra && s.extra.name))
+console.log('  状态行：' + statusLine(s))
+expireExtra(s, Date.now() + 11 * 60000)
+console.log('  十一分钟后：' + statusLine(s) + '（自己散了）')
+
+console.log('\n=== 15. 开心：被夸出来的 ===')
+s = freshState()
+for (let i = 0; i < 3; i++) applyEvent(s, 'praise', { perDayCap: 100 })
+show('连夸三次', s)
+console.log('  三轴一起往上才叫开心，缺一个就落回亲近或粘人')
+
+console.log('\n=== 16. 放心：委屈完挨哄 ===')
+s = freshState()
+for (let i = 0; i < 3; i++) applyEvent(s, 'scold', { perDayFloor: 100 })
+show('连挨三句', s)
+applyEvent(s, 'soothed', { perDayFloor: 100 })
+show('被哄好', s)
+console.log('  骂狠了会先到厌恶（X ≤ −60 压过一切），被哄回来就落「放心」')
 
 console.log('\n事件表 ' + EVENTS.length + ' 条（自动 ' + EVENTS.filter((e) => e.kind === 'auto').length +
   ' / 语义 ' + EVENTS.filter((e) => e.kind === 'semantic').length + '）')

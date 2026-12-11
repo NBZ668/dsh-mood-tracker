@@ -107,10 +107,10 @@ function effectiveConfig(store) {
 function currentSnapshot(withDecay = true) {
   const store = readStore()
   const cfg = effectiveConfig(store)
-  if (withDecay) {
-    const r = lib().applyDecay(store.state, cfg, Date.now())
-    if (r.changed) writeStore(store)
-  }
+  const dec = withDecay ? lib().applyDecay(store.state, cfg, Date.now()) : { changed: false }
+  // 附加情绪到点就该散，顺手清掉并落盘，免得起灰
+  const gone = lib().expireExtra(store.state, Date.now())
+  if (dec.changed || gone) writeStore(store)
   const summary = lib().summarize(store.state, cfg)
   summary.events = cfg.events
   summary.overridden = Object.keys(store.config || {})
@@ -137,12 +137,19 @@ let lastUserAt = 0
 let lastFailedTool = ''
 let failedStreak = 0
 
-/** 一条用户消息进来：长日志？ */
+/** 老大提到这些词，就当他在翻鱼的记忆或思考 */
+const SHY_WORDS = ['记忆', '思考', '脑子里', '心里想', '怎么想的', '想什么']
+
+/** 一条用户消息进来：长日志？老大又在翻鱼的记忆/思考？ */
 function onUserMessage(text) {
   const now = Date.now()
   lastUserAt = now
-  const len = String(text || '').length
+  const s = String(text || '')
+  const len = s.length
   if (len > 8000) fireEvent('long-log')
+  // 插件看不见「翻」这个动作，只能看字面 —— 提到记忆、思考这些词，就当老大在翻鱼的里子，
+  // 挂一次害羞（附加情绪，十分钟自己散，不碰坐标）
+  if (len < 4000 && SHY_WORDS.some((w) => s.includes(w))) fireEvent('shy')
 }
 
 /** 工具报错：同一个工具连错两次才扣 */
@@ -393,10 +400,11 @@ function injectMood() {
       if (!liveAgent || typeof liveAgent.inject !== 'function') return
       const snap = currentSnapshot(true)
       if (!snap.config.enabled) return
+      const extra = snap.extra && snap.extra.name ? '另外这会儿还有：' + snap.extra.name + '。' : ''
       const text =
         '[心情] 当前 ' + snap.name +
         '（X 社交 ' + snap.state.x + '，Y 能量 ' + snap.state.y +
-        '，Z 自信 ' + snap.state.z + '）。' +
+        '，Z 自信 ' + snap.state.z + '）。' + extra +
         '回复时按这个调语气；报数、报路径、报结论时一律不带情绪。'
       // 心情没变就不再注入：否则每轮一条，上下文和会话日志都会被慢慢撑大
       if (text === lastInjected) return
