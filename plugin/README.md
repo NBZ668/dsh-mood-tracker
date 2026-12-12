@@ -1,4 +1,4 @@
-# @nbzr66/dsh-mood-tracker
+# 心情系统（@nbzr66/dsh-mood-tracker）
 
 给 DSH 里那条鱼一个**能算的心情**：三个轴的坐标，加一张可编辑的判据表。
 
