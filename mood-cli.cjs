@@ -51,8 +51,10 @@ function backupToday() {
 
 /**
  * 抢一个独占锁：插件那边也可能同时在写，不排队就会互相盖。
+ * 2026-12-12：跟插件那边同步——锁主进程没了就立刻清，不再干等三十秒；
+ * 默认等 10 秒（以前 3 秒，稍微排队就报 timeout，鱼以为卡死）。
  */
-function acquireLock(dir, name, timeoutMs = 3000) {
+function acquireLock(dir, name, timeoutMs = 10000) {
   const lockPath = path.join(dir, name + '.lock')
   const deadline = Date.now() + timeoutMs
   fs.mkdirSync(dir, { recursive: true })
@@ -70,14 +72,32 @@ function acquireLock(dir, name, timeoutMs = 3000) {
       }
     } catch (err) {
       if (err.code !== 'EEXIST') throw err
+      let 可以清 = false
       try {
-        const st = fs.statSync(lockPath)
-        if (Date.now() - st.mtimeMs > 30000) {
-          fs.unlinkSync(lockPath)
-          continue
+        const owner = Number(String(fs.readFileSync(lockPath, 'utf8')).trim()) || 0
+        const age = Date.now() - fs.statSync(lockPath).mtimeMs
+        let 活着 = false
+        if (owner && owner !== process.pid) {
+          try {
+            process.kill(owner, 0)
+            活着 = true
+          } catch (e) {
+            活着 = !!(e && e.code === 'EPERM')
+          }
         }
+        if (owner && !活着) 可以清 = true
+        else if (!owner && age > 30000) 可以清 = true
+        else if (owner && age > 10 * 60000) 可以清 = true
       } catch {
         /* 当别人的继续等 */
+      }
+      if (可以清) {
+        try {
+          fs.unlinkSync(lockPath)
+        } catch {
+          /* 别人先清了 */
+        }
+        continue
       }
       if (Date.now() > deadline) throw new Error('lock timeout: ' + lockPath)
       const end = Date.now() + 40

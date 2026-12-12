@@ -49,6 +49,7 @@ const MESSAGE = 'release: 心情系统 v' + pkgVersion() + '\n\n'
 const FILES = [
   'LICENSE',
   'README.md',
+  'EVENTS.md',
   'mood-cli.cjs',
   'test.cjs',
   'lib/mood.js',

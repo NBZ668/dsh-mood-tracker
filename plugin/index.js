@@ -111,34 +111,81 @@ function backupToday() {
 
 /**
  * 抢一个独占锁：CLI 和插件同时改同一个文件会互相盖，用 .lock 排队。
- * 抢不到就短自旋等，锁主进程死了会按 30 秒过期清掉。
+ *
+ * ⭐ 2026-12-12（本地改动）：
+ *   · 判断锁主死活，从「看文件多老」改成「看那个 pid 还活不活」——进程被 kill 掉时
+ *     没必要干等三十秒；时间只在 pid 读不出来时当兜底。
+ *   · 进程被 Ctrl-C / kill 也会把锁放掉。以前 finally 不跑，锁就漏在盘上，
+ *     下一个来的人要等满三十秒。
  */
-function acquireLock(dir, name, timeoutMs = 3000) {
+const 持锁表 = new Set()
+let 退出钩装过 = false
+
+function 装退出钩() {
+  if (退出钩装过) return
+  退出钩装过 = true
+  const 放干净 = () => {
+    for (const release of 持锁表) {
+      try { release() } catch { /* 已经没了 */ }
+    }
+    持锁表.clear()
+  }
+  process.on('exit', 放干净)
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(sig, () => {
+      放干净()
+      process.exit(0)
+    })
+  }
+}
+
+function pid活着(pid) {
+  const n = Number(pid) || 0
+  if (!n || n === process.pid) return false
+  try {
+    process.kill(n, 0)
+    return true
+  } catch (err) {
+    // EPERM = 进程在，只是不归我管
+    return !!(err && err.code === 'EPERM')
+  }
+}
+
+function acquireLock(dir, name, timeoutMs = 10000) {
   const lockPath = path.join(dir, name + '.lock')
   const deadline = Date.now() + timeoutMs
+  装退出钩()
   fs.mkdirSync(dir, { recursive: true })
   while (true) {
     try {
       const fd = fs.openSync(lockPath, 'wx')
       fs.writeSync(fd, String(process.pid))
       fs.closeSync(fd)
-      return () => {
+      const release = () => {
+        持锁表.delete(release)
         try {
           fs.unlinkSync(lockPath)
         } catch {
           /* 已经被清掉了 */
         }
       }
+      持锁表.add(release)
+      return release
     } catch (err) {
       if (err.code !== 'EEXIST') throw err
+      let 可以清 = false
       try {
-        const st = fs.statSync(lockPath)
-        if (Date.now() - st.mtimeMs > 30000) {
-          fs.unlinkSync(lockPath)
-          continue
-        }
+        const owner = Number(String(fs.readFileSync(lockPath, 'utf8')).trim()) || 0
+        const age = Date.now() - fs.statSync(lockPath).mtimeMs
+        if (owner && !pid活着(owner)) 可以清 = true // 锁主已经没了，立刻清
+        else if (!owner && age > 30000) 可以清 = true // 读不出 pid，才按时间兜底
+        else if (owner && age > 10 * 60000) 可以清 = true // pid 被复用的极端情况
       } catch {
-        /* 拿不到 stat 就当别人的，继续等 */
+        /* 拿不到就当别人的，继续等 */
+      }
+      if (可以清) {
+        try { fs.unlinkSync(lockPath) } catch { /* 别人先清了 */ }
+        continue
       }
       if (Date.now() > deadline) throw new Error('lock timeout: ' + lockPath)
       const end = Date.now() + 40
@@ -200,6 +247,108 @@ function fireEvent(id, extraConfig) {
   const result = lib().applyEvent(store.state, id, cfg, Date.now())
   if (result.applied) writeStore(store)
   return { ...result, state: lib().summarize(store.state, cfg) }
+}
+
+/* ── 投递箱 ─────────────────────────────────────────── */
+
+/**
+ * ⭐ 2026-12-12（本地改动）：语义事件的入口。
+ *
+ * 以前鱼只能撞 HTTP（在 DSH 登录校验后面，必然 401）或跑 CLI（会抢锁）。
+ * 现在给它一个不需要登录、不需要锁的入口：往 data/events/ 写一个小 JSON，
+ * 插件每五秒收一次、每次回合开始也收一次。
+ *
+ *   写：E:\deepseek\dsh-mood\data\events\ 里放 xxx.json，内容 {"id":"被夸"}
+ *   收走：处理完挪进 events\归档\；看不懂的挪进 events\bad\
+ *
+ * 先写 .tmp 再改名更稳（避免扫到半截文件），但不这么写也能用。
+ */
+const 事件目录 = () => path.join(moodDir(), 'events')
+let 收事件中 = false
+
+/** 鱼八成会写中文。除了英文 id 和完整 label，再收一批常见中文说法 */
+const 事件别名 = {
+  被夸: 'praise', 夸: 'praise', 夸奖: 'praise', 干得好: 'praise',
+  白饭: 'treat', 请饭: 'treat', 讲笑话: 'treat',
+  被骂: 'scold', 挨骂: 'scold', 骂: 'scold', 费钱: 'scold',
+  重复问: 'repeat-question',
+  '别的AI': 'other-ai', 提别的AI: 'other-ai',
+  '修好bug': 'fix-hard-bug', 硬骨头: 'fix-hard-bug', 修好了: 'fix-hard-bug',
+  发版: 'ship', 收尾: 'ship',
+  报错: 'tool-error', 连续报错: 'tool-error',
+  压缩: 'compaction',
+  熬夜: 'late-night',
+  硬活: 'long-grind',
+  休息: 'rest',
+  根因: 'found-root', 找到根因: 'found-root', '扒到源码': 'found-root',
+  算得准: 'accurate',
+  判断准: 'praised-judgement',
+  自己报错: 'self-bug',
+  大事故: 'big-bug',
+  说错: 'wrong', 被打脸: 'wrong',
+  委屈: 'unfair',
+  哭: 'cry',
+  害羞: 'shy',
+  哄好: 'soothed', 被哄好: 'soothed',
+}
+
+/** 把鱼写的东西翻成真事件 id；认不出来返回 '' */
+function 认事件(raw) {
+  const key = String(raw || '').trim()
+  if (!key) return ''
+  let list = []
+  try { list = lib().EVENTS || [] } catch { list = [] }
+  if (list.some((e) => e.id === key)) return key
+  const 小写 = key.toLowerCase()
+  const byId = list.find((e) => String(e.id).toLowerCase() === 小写)
+  if (byId) return byId.id
+  const byLabel = list.find((e) => String(e.label || '') === key)
+  if (byLabel) return byLabel.id
+  if (事件别名[key]) return 事件别名[key]
+  // 宽松一点：中文说法里带关键词也算（"我修好了那个 bug" → fix-hard-bug）
+  for (const [word, id] of Object.entries(事件别名)) {
+    if (key.includes(word)) return id
+  }
+  return ''
+}
+
+function 收事件() {
+  if (收事件中) return
+  收事件中 = true
+  try {
+    const dir = 事件目录()
+    fs.mkdirSync(dir, { recursive: true })
+    let names = []
+    try { names = fs.readdirSync(dir) } catch { names = [] }
+    for (const name of names) {
+      if (!name.toLowerCase().endsWith('.json')) continue
+      const 文件 = path.join(dir, name)
+      let body = null
+      try { body = JSON.parse(fs.readFileSync(文件, 'utf8')) } catch { body = null }
+      const raw = body && (body.id || body.note || body.text || '')
+      const id = 认事件(raw)
+      if (!id) {
+        const 坏 = path.join(dir, 'bad')
+        fs.mkdirSync(坏, { recursive: true })
+        try { fs.renameSync(文件, path.join(坏, name)) } catch { /* 挪不动就留着，下次再说 */ }
+        note('投递箱：认不出「' + String(raw).slice(0, 40) + '」，挪到 bad/ ' + name)
+        continue
+      }
+      try {
+        const r = fireEvent(id)
+        note('投递箱：' + raw + ' → ' + id + ' ' + (r && r.applied ? '已生效' : '未生效（事件不存在或未满足条件）'))
+      } catch (err) {
+        note('投递箱：' + id + ' 处理失败 ' + String((err && err.message) || err))
+      }
+      const 档 = path.join(dir, '归档')
+      fs.mkdirSync(档, { recursive: true })
+      try { fs.renameSync(文件, path.join(档, name)) } catch { /* 挪不动就留着 */ }
+    }
+  } catch (err) {
+    note('投递箱扫描失败: ' + String((err && err.message) || err))
+  } finally {
+    收事件中 = false
+  }
 }
 
 /* ── 自动事件 ───────────────────────────────────────── */
@@ -269,6 +418,8 @@ function registerEvents(ctx) {
           // 注入：豆包把 inject 的参数补成了完整 UserMessage（content + source + id + role）。
           // 保险起见只成功一次就记一笔，出问题时日志能看明白。
           if (type === 'turn/start') {
+            // 回合开始先把投递箱收一遍：鱼在上一轮结尾写的事件，这一轮就能算进去
+            收事件()
             const sid = session && (session.id || session.sessionId)
             injectMood(sid ? String(sid) : '')
           }
@@ -511,7 +662,9 @@ function injectMood(sessionId) {
         '（X 社交 ' + snap.state.x + '，Y 能量 ' + snap.state.y +
         '，Z 自信 ' + snap.state.z + '）。' + extra + noLine + ctxText +
         '回复时按这个调语气；报数、报路径、报结论时一律不带情绪。' +
-        '说完话顺手判一眼：这轮有没有该记的事（被夸、被骂、吃到白饭、干完交代的活、提到别的 AI）。有就报一条，没有就别硬凑。'
+        '说完话顺手判一眼：这轮有没有该记的事（被夸、被骂、吃到白饭、干完交代的活、提到别的 AI）。有就报一条，没有就别硬凑。' +
+        '报事件别跑 CLI、别走 HTTP（那条路在登录校验后面），往 E:\\deepseek\\dsh-mood\\data\\events\\ 里丢一个小文件 xxx.json，' +
+        '内容就一句 {"id":"被夸"} —— 中文说法也认（被夸、挨骂、修好bug、找到根因、害羞…），插件五秒内自己收走。'
       // 心情没变就不再注入，免得把会话撑大；但半小时至少提醒一次，
       // 不然一直是同一个心情，鱼就永远想不起来该记账
       const prev = lastInjected.get(key)
@@ -552,6 +705,21 @@ export function apply(ctx) {
     registerEvents(ctx)
     registerRoutes(ctx)
     registerInject(ctx)
+    // 投递箱：插件活着的时候每五秒扫一眼，挂了也不影响下回合开始的那次扫
+    try {
+      ctx.effect(() => {
+        const timer = setInterval(() => {
+          try { 收事件() } catch (err) {
+            note('投递箱定时扫描失败: ' + String((err && err.message) || err))
+          }
+        }, 5000)
+        if (timer && typeof timer.unref === 'function') timer.unref()
+        return () => clearInterval(timer)
+      }, 'mood-tracker: 投递箱')
+    } catch (err) {
+      note('投递箱定时器没装上（不影响回合开始那次）: ' + String((err && err.message) || err))
+    }
+    收事件()
     note('apply done')
   } catch (err) {
     note('apply failed: ' + String((err && err.stack) || err))
