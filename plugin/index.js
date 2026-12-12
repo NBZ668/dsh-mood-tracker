@@ -493,7 +493,7 @@ function injectMood(sessionId) {
   setTimeout(() => {
     try {
       const agent = agents.get(key)
-      if (!agent || typeof agent.inject !== 'function') return
+      if (!agent) return
       const snap = currentSnapshot(true)
       if (!snap.config.enabled) return
       const extra = snap.extra && snap.extra.name ? '另外这会儿还有：' + snap.extra.name + '。' : ''
@@ -517,17 +517,26 @@ function injectMood(sessionId) {
       const prev = lastInjected.get(key)
       const now = Date.now()
       if (prev && prev.text === text && now - prev.t < 30 * 60000) return
-      // inject() 要的是一条完整 UserMessage：content 数组 + 生产方 source + id + role。
-      // 只传 { text } 会被写进会话日志，下次加载时报
-      // "format v4 message requires a producer-owned source kind"，整个会话废掉。
-      agent.inject({
-        id: randomUUID(),
-        role: 'user',
-        content: [{ type: 'text', text }],
-        source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'mood', text }] },
-      })
+      // ⭐ 2026-12-12（本地改动）：**不再碰 inbox**，改成写一行小文件，由 QQ 桥在
+      //   下一条用户消息里带进去。
+      //
+      //   原因（内核里看得很清楚）：
+      //     inject()   = send(msg, 'next-step', false) → nextStep 非空，这一回合再多跑一步
+      //     inbox.prepend('next-turn', …)              → nextTurn 非空，直接**开一个新回合**
+      //   两种都一样：只要此刻 agent 闲着，它就自己醒过来对着「[心情] 当前……」自言自语，
+      //   写出 `<think>`、`(停)`、重写。实测 15:32:14 那条注入，紧接着就起了一个没有用户消息的回合。
+      //   所以情绪不该去戳 inbox —— 让它跟着老大的下一句话进来就行。
+      try {
+        fs.writeFileSync(path.join(moodDir(), 'mood-line.json'), JSON.stringify({
+          brief: '[心情] ' + snap.name,
+          full: text,
+          t: Date.now(),
+        }), 'utf8')
+      } catch (err) {
+        note('写心情行失败: ' + String((err && err.message) || err))
+      }
       lastInjected.set(key, { text, t: now })
-      note('inject ok[' + key.slice(0, 16) + ']: ' + text.slice(0, 140))
+      note('写心情行[' + key.slice(0, 16) + ']: ' + text.slice(0, 140))
     } catch (err) {
       note('inject failed: ' + String((err && err.message) || err))
     }
