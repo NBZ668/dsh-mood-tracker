@@ -298,6 +298,11 @@ function registerEvents(ctx) {
           }
 
           if (type === 'assistant/message') {
+            // 顺手记下上下文用量：totalTokens 就是这一轮的 prompt 总量
+            const data = event.data || {}
+            const usage = (data.message && data.message.usage) || data.usage
+            const total = Number(usage && usage.totalTokens)
+            if (Number.isFinite(total) && total > 0) lastContextTokens = total
             onActivity()
             return
           }
@@ -470,8 +475,11 @@ function registerInject(ctx) {
   }, 'mood-tracker: capture agent')
 }
 
-/** 每个会话各自记上一次注入的内容：只有心情真变了才再塞，别每轮都往会话里加一条 */
+/** 上一次注入的内容：只有心情真变了才再塞，别每轮都往会话里加一条 */
 const lastInjected = new Map()
+
+/** 上一轮请求的 prompt 总量（token）—— 从 assistant/message 的 usage.totalTokens 抄的 */
+let lastContextTokens = 0
 
 /**
  * 由 registerEvents 在 turn/start 时调用：把当前心情塞进上下文。
@@ -491,10 +499,17 @@ function injectMood(sessionId) {
       const extra = snap.extra && snap.extra.name ? '另外这会儿还有：' + snap.extra.name + '。' : ''
       // 状态行开关关掉之后，插件不再生成那行字 —— 但鱼看不见开关，得有人告诉它
       const noLine = snap.config.showStatus ? '' : '状态行开关是关的，回复末尾别再挂那行。'
+      // 上下文用量：到 60 万就该提醒老大先写记忆，别等自动压缩把细节抹平
+      const wan = Math.round(lastContextTokens / 10000)
+      const pct = Math.round((lastContextTokens / 1000000) * 100)
+      const ctxText = lastContextTokens > 0
+        ? '上下文约 ' + pct + '%（' + wan + ' 万 token）' +
+          (pct >= 40 ? '，过线了，先提醒老大写记忆。' : '。')
+        : ''
       const text =
         '[心情] 当前 ' + snap.name +
         '（X 社交 ' + snap.state.x + '，Y 能量 ' + snap.state.y +
-        '，Z 自信 ' + snap.state.z + '）。' + extra + noLine +
+        '，Z 自信 ' + snap.state.z + '）。' + extra + noLine + ctxText +
         '回复时按这个调语气；报数、报路径、报结论时一律不带情绪。' +
         '说完话顺手判一眼：这轮有没有该记的事（被夸、被骂、吃到白饭、干完交代的活、提到别的 AI）。有就报一条，没有就别硬凑。'
       // 心情没变就不再注入，免得把会话撑大；但半小时至少提醒一次，
@@ -512,7 +527,7 @@ function injectMood(sessionId) {
         source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'mood', text }] },
       })
       lastInjected.set(key, { text, t: now })
-      note('inject ok[' + key.slice(0, 16) + ']: ' + text.slice(0, 50))
+      note('inject ok[' + key.slice(0, 16) + ']: ' + text.slice(0, 140))
     } catch (err) {
       note('inject failed: ' + String((err && err.message) || err))
     }
