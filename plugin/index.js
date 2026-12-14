@@ -68,7 +68,9 @@ function note(text) {
 function readStore() {
   const file = moodFile()
   try {
-    const raw = fs.readFileSync(file, 'utf8')
+    // 用容错读法：mood.json 被外部工具（PowerShell、编辑器）动过一次就可能带 BOM，
+    // 一份读不出来的账本会被当成“没有”，下一秒就用默认值覆盖掉，比报错更糟。
+    const raw = 读文本(file)
     const parsed = JSON.parse(raw)
     if (parsed && typeof parsed === 'object') {
       return {
@@ -312,6 +314,30 @@ function 认事件(raw) {
   return ''
 }
 
+/**
+ * 读一个小文本文件，把编码的坑先铲平。
+ *
+ * ⭐ 2026-12-14：写事件文件的多半是 PowerShell，
+ *   · Windows PowerShell 5.1 的 `Set-Content -Encoding UTF8` 一定带 BOM；
+ *   · `Out-File` / `>` 更狠，直接 UTF-16LE。
+ *   JSON.parse 碰到这两样会当场抛，body 变 null，id 跟着变 null，
+ *   文件就整批进 bad/ —— 而且日志只说“认不出 null”，看不出是编码问题。
+ *
+ *   与其指望每个写端都写对，不如读端先认下来。
+ */
+function 读文本(文件) {
+  const buf = fs.readFileSync(文件)
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.toString('utf16le').replace(/^\uFEFF/, '')
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const le = Buffer.from(buf)
+    if (le.length % 2 === 0) le.swap16()
+    return le.toString('utf16le').replace(/^\uFEFF/, '')
+  }
+  return buf.toString('utf8').replace(/^\uFEFF/, '')
+}
+
 function 收事件() {
   if (收事件中) return
   收事件中 = true
@@ -324,14 +350,24 @@ function 收事件() {
       if (!name.toLowerCase().endsWith('.json')) continue
       const 文件 = path.join(dir, name)
       let body = null
-      try { body = JSON.parse(fs.readFileSync(文件, 'utf8')) } catch { body = null }
+      let 读错 = ''
+      try {
+        body = JSON.parse(读文本(文件))
+      } catch (err) {
+        body = null
+        读错 = String((err && err.message) || err)
+      }
       const raw = body && (body.id || body.note || body.text || '')
       const id = 认事件(raw)
       if (!id) {
         const 坏 = path.join(dir, 'bad')
         fs.mkdirSync(坏, { recursive: true })
         try { fs.renameSync(文件, path.join(坏, name)) } catch { /* 挪不动就留着，下次再说 */ }
-        note('投递箱：认不出「' + String(raw).slice(0, 40) + '」，挪到 bad/ ' + name)
+        note(
+          '投递箱：认不出「' + String(raw == null ? '' : raw).slice(0, 40) + '」' +
+            (读错 ? '（解析失败：' + 读错 + '）' : '') +
+            '，挪到 bad/ ' + name,
+        )
         continue
       }
       try {
@@ -650,12 +686,12 @@ function injectMood(sessionId) {
       const extra = snap.extra && snap.extra.name ? '另外这会儿还有：' + snap.extra.name + '。' : ''
       // 状态行开关关掉之后，插件不再生成那行字 —— 但鱼看不见开关，得有人告诉它
       const noLine = snap.config.showStatus ? '' : '状态行开关是关的，回复末尾别再挂那行。'
-      // 上下文用量：到 60 万就该提醒老大先写记忆，别等自动压缩把细节抹平
+      // 上下文用量：到 45 万就该提醒老大先写记忆，别等自动压缩把细节抹平
       const wan = Math.round(lastContextTokens / 10000)
       const pct = Math.round((lastContextTokens / 1000000) * 100)
       const ctxText = lastContextTokens > 0
         ? '上下文约 ' + pct + '%（' + wan + ' 万 token）' +
-          (pct >= 40 ? '，过线了，先提醒老大写记忆。' : '。')
+          (pct >= 45 ? '，过线了，先提醒老大写记忆。' : '。')
         : ''
       const text =
         '[心情] 当前 ' + snap.name +
@@ -677,7 +713,7 @@ function injectMood(sessionId) {
       //     inject()   = send(msg, 'next-step', false) → nextStep 非空，这一回合再多跑一步
       //     inbox.prepend('next-turn', …)              → nextTurn 非空，直接**开一个新回合**
       //   两种都一样：只要此刻 agent 闲着，它就自己醒过来对着「[心情] 当前……」自言自语，
-      //   写出 `<think>`、`(停)`、重写。实测 15:32:14 那条注入，紧接着就起了一个没有用户消息的回合。
+      //   写出 ` thinking`、`(停)`、重写。实测 15:32:14 那条注入，紧接着就起了一个没有用户消息的回合。
       //   所以情绪不该去戳 inbox —— 让它跟着老大的下一句话进来就行。
       try {
         fs.writeFileSync(path.join(moodDir(), 'mood-line.json'), JSON.stringify({
