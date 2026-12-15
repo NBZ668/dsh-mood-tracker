@@ -135,6 +135,34 @@ npm i @nbzr66/dsh-mood-tracker
 | POST | `/api/mood/event` | 报一个事件 `{"id":"praise"}` |
 | POST | `/api/mood/config` | 改配置 / 加判据 / 恢复默认 |
 
+## 工具：mood_event
+
+模型能直接调的工具（0.2.8 加）。不用走 HTTP，也不用往投递箱丢文件。
+
+```
+mood_event({"event": "被夸"})
+→ 已记 praise：飘飘然（X 64 / Y -57 / Z -90）
+```
+
+- `event`：事件 id 或中文说法（被夸 / 挨骂 / 白饭 / 修好bug / 找到根因 / 害羞 / 休息 / 熬夜…）
+- `note`：可选，为什么记这条，会写进 `plugin.log`
+
+认不出来的词会返回提示，不会乱记。
+
+**兜底**：工具没挂上时，往 `data/events/` 丢一个 `xxx.json`（内容 `{"id":"被夸"}`），插件五秒内收走。
+
+## 更新记录
+
+### 0.2.8
+
+- 加 `mood_event` 工具，模型能直接记事件，不用丢文件
+- 修：设置页改内置事件的分值存不下来（保存时只提交了自定义事件）
+- 修：`mood_event` 的 `parameters` 改成完整 JSON Schema（`ctx.tools.register` 不编译，原样转发）
+
+### 0.2.7
+
+- 心情注入改走 `mood-line.json`，不再碰会话日志
+
 ## 命令行
 
 不经过 DSH 也能看和改：

@@ -262,7 +262,7 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
               config: draft.config,
-              events: draft.events.filter((e) => e.custom),
+              events: draft.events,
             }),
           })
           if (!res.ok) throw new Error('HTTP ' + res.status)

@@ -17,7 +17,8 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
 // 没有这一行，apply 里碰 ctx.connection 会直接抛「cannot get property without inject」
-export const inject = ['connection']
+// tools 同理：mood_event 工具要靠它才能注册（2026-12-15 加）
+export const inject = ['connection', 'tools']
 
 const require = createRequire(import.meta.url)
 const LOG_FILE = () => path.join(moodDir(), 'plugin.log')
@@ -221,8 +222,13 @@ function effectiveConfig(store) {
     if (v === null || v === undefined) continue
     merged[k] = v
   }
-  const custom = Array.isArray(store.events) ? store.events : []
-  merged.events = custom.length ? [...lib().EVENTS, ...custom] : lib().EVENTS
+  const stored = Array.isArray(store.events) ? store.events : []
+  // 2026-12-15：存的可能是「改过的内置」也可能是「自定义」。同 id 的覆盖内置，
+  // 其余追加在后面。改回默认值的已在保存时被筛掉，这里不用再判。
+  const byId = new Map(stored.map((e) => [e.id, e]))
+  merged.events = lib().EVENTS
+    .map((e) => (byId.has(e.id) ? { ...e, ...byId.get(e.id) } : e))
+    .concat(stored.filter((e) => !lib().EVENTS.some((b) => b.id === e.id)))
   return merged
 }
 
@@ -597,7 +603,15 @@ function registerRoutes(ctx) {
           }
 
           if (Array.isArray(body.events)) {
-            store.events = body.events.filter((e) => e && typeof e.id === 'string' && e.id.trim())
+            // 2026-12-15：客户端现在提交整张表（含内置）。内置的只在真改了才存，
+            // 改回默认值的自动掉出去 —— 删掉内置那行就等于「恢复这张默认值」。
+            // 只比 label/kind/axis/deltas 四个字段：整对象比的话，custom、
+            // 服务端补的字段会让两边永远不相等。
+            const base = new Map(lib().EVENTS.map((e) => [e.id, e]))
+            const sig = (e) => JSON.stringify([e.label, e.kind, e.axis, e.deltas])
+            store.events = body.events
+              .filter((e) => e && typeof e.id === 'string' && e.id.trim())
+              .filter((e) => !base.has(e.id) || sig(e) !== sig(base.get(e.id)))
           }
 
           if (body.setAxis && typeof body.setAxis === 'object') {
@@ -618,6 +632,81 @@ function registerRoutes(ctx) {
     })
     return () => { void dispose() }
   }, 'mood-tracker: config route')
+}
+
+/* ── 工具：让鱼自己记事件，不用往投递箱丢文件 ───────────── */
+
+/**
+ * 2026-12-15 加。之前鱼只能往 data/events/ 丢 json，常忘；HTTP 那条路被
+ * DSH 的浏览器会话鉴权挡着（401），模型够不着。工具调用是模型唯一能直接走
+ * 的通道，所以在这里开一个。
+ *
+ * 两个坑（踩过，别改回去）：
+ *   1. parameters 必须给**完整 JSON Schema**（type: 'object' + properties + required 数组）。
+ *      ctx.tools.register 不编译，原样转发给上游；写成属性表的话发出去是
+ *      {"event": {...}}，没有 type: "object"，严格网关会报
+ *      Invalid schema for function 'mood_event': got 'type: null'，一挂挂整个会话。
+ *      （defineTool 才会走 compilePropertyMap 编译，这里没用 defineTool。）
+ *   2. output 必须给，缺了注册直接失败。
+ */
+function registerTool(ctx) {
+  if (!ctx || !ctx.tools || typeof ctx.tools.register !== 'function') {
+    note('ctx.tools 不可用，mood_event 工具没装上（投递箱照旧能用）')
+    return
+  }
+  ctx.effect(() => {
+    const dispose = ctx.tools.register({
+      name: 'mood_event',
+      description:
+        '记一条心情事件。中文说法或事件 id 都行：被夸 / 挨骂 / 白饭 / 修好bug / 找到根因 / ' +
+        '害羞 / 休息 / 熬夜 等。认不出来会返回提示，不会乱记。',
+      parameters: {
+        type: 'object',
+        properties: {
+          event: {
+            type: 'string',
+            description: '事件 id 或中文说法，例如「被夸」「白饭」「找到根因」',
+          },
+          note: {
+            type: 'string',
+            description: '可选，为什么记这条，会写进日志',
+          },
+        },
+        required: ['event'],
+        additionalProperties: false,
+      },
+      output: {
+        schema: { type: 'object', properties: {}, additionalProperties: true },
+        render: (_args, value) => [{
+          type: 'text',
+          text: (value && typeof value.message === 'string') ? value.message : JSON.stringify(value),
+        }],
+      },
+      execute(args) {
+        const raw = String((args && args.event) || '').trim()
+        if (!raw) return { ok: false, message: '没给事件名，没记。' }
+        const id = 认事件(raw)
+        if (!id) return { ok: false, message: '认不出「' + raw + '」，没记。可用事件见插件设置页。' }
+        const r = fireEvent(id)
+        // summarize 返回的是 { state: {x,y,z}, name, ... }，坐标在 state 里，不在顶层
+        const snap = (r && r.state) || {}
+        const ax = snap.state || {}
+        const tip = (args && args.note) ? '（' + String(args.note).slice(0, 80) + '）' : ''
+        note('mood_event 工具记了一条: ' + raw + ' -> ' + id + tip)
+        return {
+          ok: true,
+          id,
+          name: String(snap.name || ''),
+          x: Number(ax.x) || 0,
+          y: Number(ax.y) || 0,
+          z: Number(ax.z) || 0,
+          message: '已记 ' + id + '：' + (snap.name || '') +
+            '（X ' + ax.x + ' / Y ' + ax.y + ' / Z ' + ax.z + '）',
+        }
+      },
+    })
+    return () => { void dispose() }
+  }, 'mood-tracker: mood_event tool')
 }
 
 /* ── 把心情注入到鱼的上下文 ─────────────────────────── */
@@ -699,8 +788,8 @@ function injectMood(sessionId) {
         '，Z 自信 ' + snap.state.z + '）。' + extra + noLine + ctxText +
         '回复时按这个调语气；报数、报路径、报结论时一律不带情绪。' +
         '说完话顺手判一眼：这轮有没有该记的事（被夸、被骂、吃到白饭、干完交代的活、提到别的 AI）。有就报一条，没有就别硬凑。' +
-        '报事件别跑 CLI、别走 HTTP（那条路在登录校验后面），往 E:\\deepseek\\dsh-mood\\data\\events\\ 里丢一个小文件 xxx.json，' +
-        '内容就一句 {"id":"被夸"} —— 中文说法也认（被夸、挨骂、修好bug、找到根因、害羞…），插件五秒内自己收走。'
+        '报事件直接调 mood_event 工具（参数 event 填中文说法就行，被夸、挨骂、修好bug、找到根因、害羞…）。' +
+        '工具没挂上时再退回老办法：往 E:\\deepseek\\dsh-mood\\data\\events\\ 丢一个小文件 xxx.json，内容 {"id":"被夸"}，插件五秒内自己收走。'
       // 心情没变就不再注入，免得把会话撑大；但半小时至少提醒一次，
       // 不然一直是同一个心情，鱼就永远想不起来该记账
       const prev = lastInjected.get(key)
@@ -740,6 +829,7 @@ export function apply(ctx) {
     note('apply start dir=' + moodDir())
     registerEvents(ctx)
     registerRoutes(ctx)
+    registerTool(ctx)
     registerInject(ctx)
     // 投递箱：插件活着的时候每五秒扫一眼，挂了也不影响下回合开始的那次扫
     try {
